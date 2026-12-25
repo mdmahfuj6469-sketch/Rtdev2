@@ -1,0 +1,271 @@
+name: Build NH Driver (LKM, 4.14.186)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'Kernel source repository URL (must be the 4.14.186 source for your device)'
+        required: true
+        default: ''
+      kernel_branch:
+        description: 'Kernel source branch or tag'
+        required: true
+        default: ''
+      defconfig_name:
+        description: 'Defconfig target name created from defconfig_file'
+        required: true
+        default: 'nh_defconfig'
+      defconfig_file:
+        description: 'Device defconfig file inside this repo'
+        required: true
+        default: 'device.config'
+      localversion:
+        description: 'LOCALVERSION passed to make (must match the running kernel, e.g. -perf)'
+        required: true
+        default: '-perf'
+      symvers_url:
+        description: 'Optional URL of a prebuilt Module.symvers (fast path; empty = full modules build)'
+        required: false
+        default: ''
+      debug:
+        description: 'Enable debug output'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Check inputs
+        run: |
+          if [ -z "${{ inputs.kernel_repo }}" ] || [ -z "${{ inputs.kernel_branch }}" ]; then
+            echo "kernel_repo and kernel_branch are required"; exit 1
+          fi
+
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          swap-size-mb: 8192
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+          remove-docker-images: "true"
+
+      - name: Checkout Driver Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Environment & Dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential libncurses-dev bison flex libssl-dev bc \
+            git wget curl zip dos2unix cpio kmod zstd xz-utils python3
+
+          echo "KSRC=$GITHUB_WORKSPACE/kernel" >> "$GITHUB_ENV"
+          echo "KOUT=$GITHUB_WORKSPACE/kernel/out" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=root" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=root" >> "$GITHUB_ENV"
+          echo "HOSTCC=/usr/bin/gcc" >> "$GITHUB_ENV"
+          echo "HOSTCXX=/usr/bin/g++" >> "$GITHUB_ENV"
+          echo "HOSTLD=/usr/bin/ld" >> "$GITHUB_ENV"
+          echo "HOSTAR=/usr/bin/ar" >> "$GITHUB_ENV"
+
+      - name: Download Neutron-Clang Toolchain
+        run: |
+          set -e
+          mkdir -p toolchain/clang
+          cd toolchain/clang
+          wget -q https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/06092026/neutron-clang-06092026.tar.zst
+          tar -xf neutron-clang-06092026.tar.zst
+          rm -f neutron-clang-06092026.tar.zst
+          ls -la
+          echo "PATH=$GITHUB_WORKSPACE/toolchain/clang/bin:$PATH" >> "$GITHUB_ENV"
+
+      - name: Setup GCC Toolchain
+        run: |
+          set -e
+          mkdir -p toolchain
+          cd toolchain
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git gcc64
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git gcc32
+          echo "PATH=$GITHUB_WORKSPACE/toolchain/clang/bin:$GITHUB_WORKSPACE/toolchain/gcc64/bin:$GITHUB_WORKSPACE/toolchain/gcc32/bin:$PATH" >> "$GITHUB_ENV"
+
+      - name: Prepare Kernel Source
+        run: |
+          set -e
+          KREPO="${{ inputs.kernel_repo }}"
+          KBRANCH="${{ inputs.kernel_branch }}"
+          NORM=$(printf '%s' "$KREPO" | sed -E 's#^https?://github\.com/##; s#\.git$##')
+          CUR=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          NORM_LC=$(printf '%s' "$NORM" | tr '[:upper:]' '[:lower:]')
+          if [ "$CUR" = "$NORM_LC" ]; then
+            echo "Current repository is the kernel source; using workspace directly"
+            ln -sfn "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/kernel"
+          else
+            git clone --depth=1 --recurse-submodules --shallow-submodules \
+              -b "$KBRANCH" "$KREPO" "$GITHUB_WORKSPACE/kernel"
+          fi
+          ls -la "$GITHUB_WORKSPACE/kernel" | sed -n '1,20p'
+
+      - name: Patch LSM Kconfig for baseband_guard (only if present)
+        run: |
+          set -e
+          cd "$KSRC"
+          if [ -f security/Kconfig ]; then
+            sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig || true
+            grep -n 'baseband_guard' security/Kconfig || true
+          fi
+
+      - name: Prepare Defconfig (clear CONFIG_LOCALVERSION)
+        run: |
+          set -e
+          cd "$KSRC"
+          cp "$GITHUB_WORKSPACE/${{ inputs.defconfig_file }}" "arch/arm64/configs/${{ inputs.defconfig_name }}"
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' "arch/arm64/configs/${{ inputs.defconfig_name }}"
+          sed -i 's/^# CONFIG_LOCALVERSION is not set/CONFIG_LOCALVERSION=""/' "arch/arm64/configs/${{ inputs.defconfig_name }}"
+          grep -n '^CONFIG_LOCALVERSION' "arch/arm64/configs/${{ inputs.defconfig_name }}" || true
+
+      - name: Configure Kernel
+        run: |
+          set -e
+          cd "$KSRC"
+          make O="$KOUT" ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+            LD=ld.lld "${{ inputs.defconfig_name }}"
+          REL=$(make -s O="$KOUT" ARCH=arm64 CC=clang LOCALVERSION="${{ inputs.localversion }}" kernelrelease | tail -n 1)
+          echo "EXPECTED_RELEASE=$REL" >> "$GITHUB_ENV"
+          echo "Kernel release: $REL"
+
+      - name: Build Kernel (full modules) or Fast Path (modules_prepare)
+        run: |
+          set -e
+          cd "$KSRC"
+          mkdir -p "$KOUT"
+          FAST=0
+          if [ -f "$KSRC/kernel.Module.symvers" ]; then
+            echo "Found kernel.Module.symvers in repo -> fast path"
+            cp -f "$KSRC/kernel.Module.symvers" "$KOUT/Module.symvers"
+            FAST=1
+          elif [ -n "${{ inputs.symvers_url }}" ]; then
+            echo "Downloading Module.symvers -> fast path"
+            wget -qO "$KOUT/Module.symvers" "${{ inputs.symvers_url }}"
+            FAST=1
+          fi
+
+          if [ "$FAST" = "1" ]; then
+            make -j$(nproc --all) O="$KOUT" ARCH=arm64 \
+              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+              CROSS_COMPILE=aarch64-linux-android- \
+              CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+              LD=ld.lld LOCALVERSION="${{ inputs.localversion }}" \
+              modules_prepare
+          else
+            make -j$(nproc --all) O="$KOUT" ARCH=arm64 \
+              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+              CROSS_COMPILE=aarch64-linux-android- \
+              CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+              LD=ld.lld LOCALVERSION="${{ inputs.localversion }}" \
+              modules
+          fi
+          ls -la "$KOUT/Module.symvers"
+
+      - name: Build NH Driver Module
+        run: |
+          set -e
+          make -C "$KSRC" O="$KOUT" M="$GITHUB_WORKSPACE/driver" ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+            LD=ld.lld LOCALVERSION="${{ inputs.localversion }}" \
+            modules
+          ls -la "$GITHUB_WORKSPACE/driver/nh.ko"
+
+      - name: Verify Module (strip, vermagic, module_layout CRC)
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/driver"
+
+          STRIP=$(command -v llvm-strip || echo "$GITHUB_WORKSPACE/toolchain/clang/bin/llvm-strip")
+          NM=$(command -v llvm-nm || command -v nm)
+          cp -f nh.ko nh.unstripped.ko
+          "$STRIP" --strip-debug nh.ko
+
+          echo "--- modinfo ---"
+          modinfo nh.ko | sed -n '1,20p'
+
+          echo "--- vermagic check ---"
+          VERMAGIC=$(modinfo -F vermagic nh.ko)
+          echo "vermagic : $VERMAGIC"
+          echo "expected : $EXPECTED_RELEASE"
+          case "$VERMAGIC" in
+            "$EXPECTED_RELEASE "*) echo "VERMAGIC_OK" ;;
+            *) echo "VERMAGIC_MISMATCH"; exit 1 ;;
+          esac
+
+          echo "--- module_layout CRC check ---"
+          modprobe --dump-modversions nh.ko > /tmp/nh.versions
+          KO_CRC=$(awk '$2=="module_layout"{print tolower($1)}' /tmp/nh.versions)
+          KRN_CRC=$(awk '$2=="module_layout"{print tolower($1)}' "$KOUT/Module.symvers")
+          echo "ko module_layout     : $KO_CRC"
+          echo "kernel module_layout : $KRN_CRC"
+          if [ -z "$KO_CRC" ] || [ "$KO_CRC" != "$KRN_CRC" ]; then
+            echo "CRC_MISMATCH"
+            exit 1
+          fi
+          echo "CRC_OK"
+
+          echo "--- undefined symbols ---"
+          "$NM" -u nh.ko | sort | sed -n '1,120p'
+
+          echo "--- undefined symbol resolution ---"
+          "$NM" -u nh.ko | awk '{print $NF}' | grep -v '^__crc_' | sort -u > /tmp/nh.undef
+          awk '{print $2}' "$KOUT/Module.symvers" | sort -u > /tmp/nh.exported
+          MISSING=$(comm -23 /tmp/nh.undef /tmp/nh.exported || true)
+          if [ -n "$MISSING" ]; then
+            echo "UNRESOLVED_SYMBOLS:"; echo "$MISSING"; exit 1
+          fi
+          echo "SYMBOLS_OK"
+
+          echo "--- hw_breakpoint export check ---"
+          for sym in register_user_hw_breakpoint unregister_hw_breakpoint; do
+            if grep -qx "$sym" /tmp/nh.exported; then
+              echo "HWBP_SYMBOL_OK $sym"
+            else
+              echo "HWBP_SYMBOL_MISSING $sym"
+              echo "  -> CONFIG_HAVE_HW_BREAKPOINT / CONFIG_PERF_EVENTS is off in this"
+              echo "     kernel build. Driver still loads: 0x804..0x809 fall back to"
+              echo "     no-op stubs (real_count = 0)."
+            fi
+          done
+
+          echo "VERIFY_OK"
+
+      - name: Build safe loader (embed nh.ko)
+        run: |
+          set -e
+          chmod +x make_loader.sh
+          ./make_loader.sh driver/nh.ko nh_loader_safe.sh 5.10_A12 "$EXPECTED_RELEASE"
+          ls -la nh_loader_safe.sh
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nh-driver-${{ github.run_number }}
+          path: |
+            driver/nh.ko
+            driver/nh.c
+            driver/Makefile
+            make_loader.sh
+            nh_loader.template.sh
+            nh_loader_safe.sh
+            README.md
